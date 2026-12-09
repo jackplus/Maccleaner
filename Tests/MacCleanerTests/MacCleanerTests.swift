@@ -157,6 +157,42 @@ final class MacCleanerSharedTests: XCTestCase {
         XCTAssertNotNil(JSON.dec(AppQuery.self, legacy))
     }
 
+    func testWindowReopenPlannerAllStates() {
+        // 1. Miniaturized window (isVisible == false, canBecomeMain == false) must deminiaturize
+        let minimized = [
+            WindowSnapshot(index: 0, isPanel: true, isMiniaturized: true, isVisible: false, canBecomeMain: false, isOnActiveSpace: false),
+            WindowSnapshot(index: 1, isPanel: false, isMiniaturized: true, isVisible: false, canBecomeMain: false, isOnActiveSpace: false)
+        ]
+        XCTAssertEqual(WindowReopenPlanner.decide(windows: minimized, hasOpenMainWindow: true), .deminiaturize(index: 1))
+
+        // 2. Visible window on active Space orders front directly
+        let visibleActive = [
+            WindowSnapshot(index: 0, isPanel: false, isMiniaturized: false, isVisible: true, canBecomeMain: true, isOnActiveSpace: true)
+        ]
+        XCTAssertEqual(WindowReopenPlanner.decide(windows: visibleActive, hasOpenMainWindow: true), .orderFront(index: 0))
+
+        // 3. Visible non-fullscreen window on another Space moves to active Space and orders front
+        let offSpace = [
+            WindowSnapshot(index: 0, isPanel: false, isMiniaturized: false, isVisible: true, canBecomeMain: true, isOnActiveSpace: false, isFullScreen: false)
+        ]
+        XCTAssertEqual(WindowReopenPlanner.decide(windows: offSpace, hasOpenMainWindow: true), .moveToActiveSpaceAndOrderFront(index: 0))
+
+        // 4. Visible fullscreen window on another Space orders front without mutating Space behavior
+        let offSpaceFullScreen = [
+            WindowSnapshot(index: 0, isPanel: false, isMiniaturized: false, isVisible: true, canBecomeMain: true, isOnActiveSpace: false, isFullScreen: true)
+        ]
+        XCTAssertEqual(WindowReopenPlanner.decide(windows: offSpaceFullScreen, hasOpenMainWindow: true), .orderFront(index: 0))
+
+        // 5. Closed window (not visible, not miniaturized) reopens via openMainWindow when available
+        let closed = [
+            WindowSnapshot(index: 0, isPanel: false, isMiniaturized: false, isVisible: false, canBecomeMain: false, isOnActiveSpace: false)
+        ]
+        XCTAssertEqual(WindowReopenPlanner.decide(windows: closed, hasOpenMainWindow: true), .openMainWindow)
+
+        // 6. Closed window with no openMainWindow callback falls back to AppKit
+        XCTAssertEqual(WindowReopenPlanner.decide(windows: closed, hasOpenMainWindow: false), .fallbackToSystem)
+    }
+
     func testValidators() {
         XCTAssertTrue(SystemPolicy.validReceiptID("com.vendor.pkg-1.0"))
         XCTAssertFalse(SystemPolicy.validReceiptID("com.apple.pkg.Core"))

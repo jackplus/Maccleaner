@@ -3,17 +3,89 @@ import AppKit
 import ServiceManagement
 import MacCleanerShared
 
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    var openMainWindow: (() -> Void)?
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // Ensure relaunching after closing the window never restores a windowless state.
+        UserDefaults.standard.register(defaults: ["NSQuitAlwaysKeepsWindows": false])
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        sender.unhide(nil)
+        sender.activate(ignoringOtherApps: true)
+
+        let windows = sender.windows
+        let snapshots = windows.enumerated().map { idx, w in
+            WindowSnapshot(
+                index: idx,
+                isPanel: w is NSPanel,
+                isMiniaturized: w.isMiniaturized,
+                isVisible: w.isVisible,
+                canBecomeMain: w.canBecomeMain,
+                isOnActiveSpace: w.isOnActiveSpace,
+                isFullScreen: w.styleMask.contains(.fullScreen)
+            )
+        }
+
+        switch WindowReopenPlanner.decide(windows: snapshots, hasOpenMainWindow: openMainWindow != nil) {
+        case .deminiaturize(let idx):
+            let w = windows[idx]
+            w.deminiaturize(nil)
+            w.makeKeyAndOrderFront(nil)
+            return false
+        case .orderFront(let idx):
+            windows[idx].makeKeyAndOrderFront(nil)
+            return false
+        case .moveToActiveSpaceAndOrderFront(let idx):
+            let w = windows[idx]
+            let prevBehavior = w.collectionBehavior
+            w.collectionBehavior.insert(.moveToActiveSpace)
+            w.makeKeyAndOrderFront(nil)
+            w.collectionBehavior = prevBehavior
+            return false
+        case .openMainWindow:
+            openMainWindow?()
+            return false
+        case .fallbackToSystem:
+            return true
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+}
+
 struct MacCleanerApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var model = AppModel()
-    init() { NSApplication.shared.setActivationPolicy(.regular) }
     var body: some Scene {
-        WindowGroup("MacCleaner") {
-            RootView()
+        Window("MacCleaner", id: "main") {
+            MainWindowHost(appDelegate: appDelegate)
                 .environmentObject(model)
                 .frame(minWidth: 980, minHeight: 640)
-                .onAppear { NSApp.activate(ignoringOtherApps: true) }
         }
         .defaultSize(width: 1120, height: 720)
+    }
+}
+
+private struct MainWindowHost: View {
+    @Environment(\.openWindow) private var openWindow
+    let appDelegate: AppDelegate
+    var body: some View {
+        RootView()
+            .onAppear {
+                let open = openWindow
+                appDelegate.openMainWindow = { open(id: "main") }
+                NSApp.activate(ignoringOtherApps: true)
+            }
     }
 }
 
@@ -61,6 +133,7 @@ final class AppModel: ObservableObject {
     @Published var quarantineError: String?
 
     private var scanGeneration = 0
+    private var fdaRefreshGeneration = 0
 
     var helperEnabled: Bool { helperServiceStatus == .enabled }
     var helperStatus: String { HelperClient.statusText(for: helperServiceStatus) }
@@ -78,7 +151,17 @@ final class AppModel: ObservableObject {
         catch { rulesError = error.localizedDescription }
     }
 
-    func refreshFDA() { fdaReport = FullDiskAccess.probe() }
+    func refreshFDA() {
+        fdaRefreshGeneration += 1
+        let gen = fdaRefreshGeneration
+        Task.detached(priority: .utility) {
+            let report = FullDiskAccess.probe()
+            await MainActor.run {
+                guard self.fdaRefreshGeneration == gen else { return }
+                self.fdaReport = report
+            }
+        }
+    }
 
     func scanJunk() {
         guard !scanning else { return }

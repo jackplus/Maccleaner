@@ -416,6 +416,57 @@ public struct QuarantineStore {
     }
 }
 
+/// Pure decision model for macOS Dock-reopen window handling (kept in MacCleanerShared so `swift test` exercises it).
+public struct WindowSnapshot: Equatable {
+    public let index: Int
+    public let isPanel: Bool
+    public let isMiniaturized: Bool
+    public let isVisible: Bool
+    public let canBecomeMain: Bool
+    public let isOnActiveSpace: Bool
+    public let isFullScreen: Bool
+
+    public init(index: Int, isPanel: Bool, isMiniaturized: Bool, isVisible: Bool,
+                canBecomeMain: Bool, isOnActiveSpace: Bool, isFullScreen: Bool = false) {
+        self.index = index
+        self.isPanel = isPanel
+        self.isMiniaturized = isMiniaturized
+        self.isVisible = isVisible
+        self.canBecomeMain = canBecomeMain
+        self.isOnActiveSpace = isOnActiveSpace
+        self.isFullScreen = isFullScreen
+    }
+}
+
+public enum WindowReopenAction: Equatable {
+    case deminiaturize(index: Int)
+    case orderFront(index: Int)
+    case moveToActiveSpaceAndOrderFront(index: Int)
+    case openMainWindow
+    case fallbackToSystem
+}
+
+public enum WindowReopenPlanner {
+    public static func decide(windows: [WindowSnapshot], hasOpenMainWindow: Bool) -> WindowReopenAction {
+        let nonPanels = windows.filter { !$0.isPanel }
+        // Miniaturized windows report isVisible == false and canBecomeMain == false in AppKit,
+        // so check isMiniaturized BEFORE requiring canBecomeMain.
+        if let minimized = nonPanels.first(where: { $0.isMiniaturized }) {
+            return .deminiaturize(index: minimized.index)
+        }
+        let visibleMain = nonPanels.filter { $0.isVisible && $0.canBecomeMain }
+        if let onSpace = visibleMain.first(where: { $0.isOnActiveSpace }) {
+            return .orderFront(index: onSpace.index)
+        }
+        if let offSpace = visibleMain.first {
+            return offSpace.isFullScreen
+                ? .orderFront(index: offSpace.index)
+                : .moveToActiveSpaceAndOrderFront(index: offSpace.index)
+        }
+        return hasOpenMainWindow ? .openMainWindow : .fallbackToSystem
+    }
+}
+
 /// Runs an external executable and captures combined output without risking a pipe-buffer deadlock.
 @discardableResult
 public func run(_ exe: String, _ args: [String]) -> (Int32, String) {
