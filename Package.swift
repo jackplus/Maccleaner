@@ -5,8 +5,9 @@ let package = Package(
     platforms: [.macOS(.v14)],
     targets: [
         .target(name: "MacCleanerShared", path: "Sources/MacCleanerShared"),
-        .executableTarget(name: "MacCleaner", dependencies: ["MacCleanerShared"], path: "Sources/MacCleaner"),
+        .target(name: "MacCleanerCore", dependencies: ["MacCleanerShared"], path: "Sources/MacCleanerCore"),
+        .executableTarget(name: "MacCleaner", dependencies: ["MacCleanerShared", "MacCleanerCore"], path: "Sources/MacCleaner"),
         .executableTarget(name: "MacCleanerHelper", dependencies: ["MacCleanerShared"], path: "Sources/MacCleanerHelper"),
-        .testTarget(name: "MacCleanerTests", dependencies: ["MacCleanerShared"], path: "Tests/MacCleanerTests"),
+        .testTarget(name: "MacCleanerTests", dependencies: ["MacCleanerShared", "MacCleanerCore"], path: "Tests/MacCleanerTests"),
     ]
 )

@@ -3,7 +3,7 @@ import Foundation
 public let helperMachService = "com.tedji.MacCleaner.Helper"
 public let helperPlistName = "com.tedji.MacCleaner.Helper.plist"
 public let appBundleID = "com.tedji.MacCleaner"
-public let helperVersion = "1.2.0"
+public let helperVersion = "1.3.0"
 
 /// All payloads are JSON `Data` so no NSSecureCoding class allowlists are needed.
 @objc public protocol MacCleanerHelperProtocol {
@@ -13,6 +13,7 @@ public let helperVersion = "1.2.0"
     func forgetReceipts(_ ids: [String], reply: @escaping (Data?, String?) -> Void)
     func listQuarantine(reply: @escaping (Data?, String?) -> Void)
     func restore(_ entryIDs: [String], reply: @escaping (Data?, String?) -> Void)
+    func purgeQuarantine(_ entryIDs: [String], reply: @escaping (Data?, String?) -> Void)
 }
 
 public struct AppQuery: Codable {
@@ -21,11 +22,19 @@ public struct AppQuery: Codable {
     public var teamID: String?
     /// Bundle IDs of the OTHER installed apps, so their files are never attributed to this one. Optional for wire compatibility.
     public var otherBundleIDs: [String]?
-    public init(bundleID: String, name: String, teamID: String?, otherBundleIDs: [String]? = nil) {
+    /// Additional candidate names (e.g., unlocalized .app filename stem) for matching localized apps.
+    public var extraNames: [String]?
+    /// Team IDs of OTHER installed apps, so shared vendor files are not attributed when siblings remain.
+    public var otherTeamIDs: [String]?
+
+    public init(bundleID: String, name: String, teamID: String?, otherBundleIDs: [String]? = nil,
+                extraNames: [String]? = nil, otherTeamIDs: [String]? = nil) {
         self.bundleID = bundleID
         self.name = name
         self.teamID = teamID
         self.otherBundleIDs = otherBundleIDs
+        self.extraNames = extraNames
+        self.otherTeamIDs = otherTeamIDs
     }
 }
 
@@ -124,9 +133,10 @@ public struct SystemPolicy {
     ]
     static let appleNames: Set<String> = [
         "apple", "app store", "crashreporter", "mobilesync", "mobile sync", "applepushservice",
-        "ilifemediabrowser", "script editor", "systemmigration", "dirservices", "replayd",
-        "diagnosticreports", "audio", "colorsync", "keychains", "displaybundles", "coreanalytics",
-        "trial", "networkserviceproxy", "aonsensed", "retaildemo", "installer", "dmg", "ipp"
+        "ilifemediabrowser", "script editor", "systemmigration", "dirservices", "directoryservice",
+        "opendirectory", "systemconfiguration", "logging", "btserver", "livefsd", "windowserver", "xsan",
+        "replayd", "diagnosticreports", "audio", "colorsync", "keychains", "displaybundles",
+        "coreanalytics", "trial", "networkserviceproxy", "aonsensed", "retaildemo", "installer", "dmg", "ipp"
     ]
     public let root: String
     public let ownBundlePath: String?
@@ -159,16 +169,18 @@ public struct SystemPolicy {
 
     /// Common structural & policy checks independent of whether `path` currently exists.
     private func checkCommon(_ path: String) -> String? {
-        guard path.hasPrefix("/"), !path.contains("/../"), !path.hasSuffix("/.."), !path.contains("\0") else {
+        guard path.hasPrefix("/"), !path.contains("\0") else {
             return "not a clean absolute path"
         }
-        // Component check instead of `standardizingPath`, which also rewrites "/private/…" and so rejected valid paths.
-        let comps = path.split(separator: "/", omittingEmptySubsequences: false).dropFirst()
-        guard !comps.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else { return "path not normalized" }
+        // Component-based normalization check (avoid NSString.standardizingPath which strips leading "/private").
+        let comps = path.split(separator: "/", omittingEmptySubsequences: false)
+        if comps.count < 2 || path.hasSuffix("/") || comps.dropFirst().contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) {
+            return "path not normalized"
+        }
         let name = (path as NSString).lastPathComponent
         let lname = name.lowercased()
         if name.isEmpty || name == "." || name.hasPrefix(".") { return "hidden or empty name" }
-        if lname.hasPrefix("com.apple.") || Self.appleNames.contains(lname) { return "Apple item" }
+        if lname.hasPrefix("com.apple.") || lname.hasPrefix("org.cups.") || Self.appleNames.contains(lname) { return "Apple item" }
         if lname == "maccleaner" || lname.hasPrefix("com.tedji.maccleaner") { return "MacCleaner's own item" }
         if root.isEmpty {
             for d in Self.denyPrefixes where path == d || path.hasPrefix(d + "/") { return "denied system location" }
@@ -212,26 +224,32 @@ public struct SystemPolicy {
 public enum DiskSize {
     public static func of(_ path: String) -> Int64 {
         let url = URL(fileURLWithPath: path)
-        let keys: [URLResourceKey] = [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .isDirectoryKey, .isSymbolicLinkKey]
+        let keys: [URLResourceKey] = [
+            .totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .isDirectoryKey,
+            .isSymbolicLinkKey, .linkCountKey, .fileResourceIdentifierKey
+        ]
         let keySet = Set(keys)
         guard let v = try? url.resourceValues(forKeys: keySet), v.isSymbolicLink != true else { return 0 }
         if v.isDirectory != true { return Int64(v.totalFileAllocatedSize ?? v.fileAllocatedSize ?? 0) }
         var total: Int64 = 0
+        var seenHardlinks = Set<AnyHashable>()
         FileManager.default.enumerator(at: url, includingPropertiesForKeys: keys, options: [], errorHandler: { _, _ in true })?
             .forEach {
-                if let u = $0 as? URL,
-                   let r = try? u.resourceValues(forKeys: keySet),
-                   r.isSymbolicLink != true,
-                   r.isDirectory != true {
-                    total += Int64(r.totalFileAllocatedSize ?? r.fileAllocatedSize ?? 0)
+                guard let u = $0 as? URL,
+                      let r = try? u.resourceValues(forKeys: keySet),
+                      r.isSymbolicLink != true,
+                      r.isDirectory != true else { return }
+                if (r.linkCount ?? 1) > 1, let fid = r.fileResourceIdentifier as? AnyHashable {
+                    guard seenHardlinks.insert(fid).inserted else { return }
                 }
+                total += Int64(r.totalFileAllocatedSize ?? r.fileAllocatedSize ?? 0)
             }
         return total
     }
 }
 
 public enum SystemLeftoverScanner {
-    static func plistMatchesApp(_ plist: NSDictionary, bid: String, appName: String) -> Bool {
+    static func plistMatchesApp(_ plist: NSDictionary, bid: String, appNames: [String], otherBundleIDs: [String]) -> Bool {
         var strings: [String] = []
         if let label = plist["Label"] as? String { strings.append(label) }
         if let prog = plist["Program"] as? String { strings.append(prog) }
@@ -240,11 +258,19 @@ public enum SystemLeftoverScanner {
         else if let assoc = plist["AssociatedBundleIdentifiers"] as? String { strings.append(assoc) }
         if let mach = plist["MachServices"] as? [String: Any] { strings.append(contentsOf: mach.keys) }
 
-        let appBundleNeedle = appName.count >= 3 ? "/\(appName.lowercased()).app/" : nil
+        // If the plist references or is shared with another installed app, never auto-attribute it.
+        for raw in strings {
+            let s = raw.lowercased()
+            if NameMatch.matchesOtherInstalledBundle(s, bundleID: bid, others: otherBundleIDs) {
+                return false
+            }
+        }
+
+        let needles = appNames.map { $0.lowercased() }.filter { $0.count >= 3 }.map { "/\($0).app/" }
         for raw in strings {
             let s = raw.lowercased()
             if NameMatch.matchesBundleID(s, bundleID: bid) { return true }
-            if let needle = appBundleNeedle, s.contains(needle) { return true }
+            if needles.contains(where: { s.contains($0) }) { return true }
         }
         return false
     }
@@ -252,9 +278,11 @@ public enum SystemLeftoverScanner {
     public static func scan(_ q: AppQuery, policy: SystemPolicy) -> [SystemItem] {
         let bid = q.bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard bid.count >= 3, bid.contains("."), !bid.hasPrefix("com.apple.") else { return [] }
-        let n = NameMatch.normalize(q.name)
+        let rawNames = Array(Set(([q.name] + (q.extraNames ?? [])).filter { !$0.isEmpty }))
+        let normNames = Array(Set(rawNames.map(NameMatch.normalize).filter { $0.count >= 3 }))
         let team = q.teamID.flatMap { $0.count >= 4 ? $0.lowercased() : nil }
         let others = (q.otherBundleIDs ?? []).map { $0.lowercased() }
+        let otherTeams = Set((q.otherTeamIDs ?? []).map { $0.lowercased() })
         var out: [SystemItem] = []
         for d in SystemPolicy.allowedDirs {
             let dir = policy.allowedDir(d)
@@ -264,6 +292,10 @@ public enum SystemLeftoverScanner {
                 let l = e.lowercased()
                 let base = NameMatch.stripKnownExtension(l)
                 if NameMatch.matchesOtherInstalledBundle(l, bundleID: bid, others: others) { continue }
+                if let t = team, l.hasPrefix(t + ".") {
+                    let suffix = String(l.dropFirst(t.count + 1))
+                    if NameMatch.matchesOtherInstalledBundle(suffix, bundleID: bid, others: others) { continue }
+                }
                 var conf: String?
                 var note = ""
                 if NameMatch.matchesBundleID(l, bundleID: bid) {
@@ -271,13 +303,14 @@ public enum SystemLeftoverScanner {
                 } else if (d.hasSuffix("LaunchDaemons") || d.hasSuffix("LaunchAgents")),
                           !policy.isSymlink(p),
                           let pl = NSDictionary(contentsOfFile: p),
-                          plistMatchesApp(pl, bid: bid, appName: q.name) {
+                          plistMatchesApp(pl, bid: bid, appNames: rawNames, otherBundleIDs: others) {
                     conf = "high"; note = "launchd plist references app"
-                } else if let t = team, l.hasPrefix(t + ".") || l.contains("." + t + ".") || base.hasSuffix("." + t) {
+                } else if let t = team, !otherTeams.contains(t),
+                          (l.hasPrefix(t + ".") || l.contains("." + t + ".") || base.hasSuffix("." + t)) {
                     conf = "medium"; note = "team ID"
-                } else if n.count >= 3, NameMatch.normalize(base) == n {
+                } else if normNames.contains(where: { NameMatch.normalize(base) == $0 }) {
                     conf = "medium"; note = "app name"
-                } else if n.count >= 5, NameMatch.normalize(base).contains(n) {
+                } else if normNames.contains(where: { $0.count >= 5 && NameMatch.normalize(base).contains($0) }) {
                     conf = "low"; note = "app name (partial)"
                 }
                 if let c = conf {
@@ -299,6 +332,7 @@ public struct QuarantineStore {
     }
 
     private static let lock = NSLock()
+    private static let entryIDPattern = "^[0-9]{8}-[0-9]{6}-[A-F0-9]{8}$"
 
     private static func makeTimestamp() -> String {
         let f = DateFormatter()
@@ -332,35 +366,45 @@ public struct QuarantineStore {
     }
 
     public func quarantine(_ path: String, guiUID: uid_t? = nil) throws -> QuarantineEntry {
-        Self.lock.lock()
-        defer { Self.lock.unlock() }
+        var launchdTarget: String?
+        let entry: QuarantineEntry = try {
+            Self.lock.lock()
+            defer { Self.lock.unlock() }
 
-        if let why = policy.check(path) { throw err(why) }
-        let fm = FileManager.default
-        // Resolve the launchd target BEFORE moving (needs the plist), but only unload AFTER the move succeeded,
-        // so a failed quarantine never leaves a vendor daemon stopped.
-        let launchdTarget = launchdDomainTarget(for: path, guiUID: guiUID)
+            if let why = policy.check(path) { throw err(why) }
+            let fm = FileManager.default
+            // Resolve the launchd target BEFORE moving (needs the plist), but only unload AFTER releasing the lock.
+            launchdTarget = launchdDomainTarget(for: path, guiUID: guiUID)
 
-        try ensureQuarantineDirs()
-        let id = Self.makeTimestamp() + "-" + UUID().uuidString.prefix(8)
-        let dir = policy.quarantineBase + "/" + id
-        try fm.createDirectory(atPath: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            try ensureQuarantineDirs()
+            let id = Self.makeTimestamp() + "-" + UUID().uuidString.prefix(8)
+            let dir = policy.quarantineBase + "/" + id
+            try fm.createDirectory(atPath: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
 
-        let dest = dir + "/" + (path as NSString).lastPathComponent
-        let size = DiskSize.of(path)
-        let entry = QuarantineEntry(id: id, originalPath: path, quarantinedPath: dest, date: Date(), size: size)
-        let entryData = try JSON.encThrowing(entry)
+            let dest = dir + "/" + (path as NSString).lastPathComponent
+            let size = DiskSize.of(path)
+            let created = QuarantineEntry(id: id, originalPath: path, quarantinedPath: dest, date: Date(), size: size)
+            let entryData = try JSON.encThrowing(created)
 
-        try fm.moveItem(atPath: path, toPath: dest)
-        do {
-            try entryData.write(to: URL(fileURLWithPath: dir + "/entry.json"), options: .atomic)
-        } catch {
-            // Roll back move so the item is never left orphaned without metadata
-            try? fm.moveItem(atPath: dest, toPath: path)
-            try? fm.removeItem(atPath: dir)
-            throw error
+            try fm.moveItem(atPath: path, toPath: dest)
+            do {
+                try entryData.write(to: URL(fileURLWithPath: dir + "/entry.json"), options: .atomic)
+            } catch {
+                // Roll back move so the item is never left orphaned without metadata
+                try? fm.moveItem(atPath: dest, toPath: path)
+                try? fm.removeItem(atPath: dir)
+                throw error
+            }
+            return created
+        }()
+
+        // Run launchctl outside Self.lock with a bounded timeout so a stuck daemon never deadlocks QuarantineStore.
+        if let t = launchdTarget {
+            let (code, out) = run("/bin/launchctl", ["bootout", t], timeout: 15)
+            if code != 0 {
+                NSLog("MacCleanerHelper launchctl bootout %@ exited %d: %@", t, code, out)
+            }
         }
-        if let t = launchdTarget { run("/bin/launchctl", ["bootout", t]) }
         return entry
     }
 
@@ -381,34 +425,65 @@ public struct QuarantineStore {
     }
 
     public func restore(_ id: String, guiUID: uid_t? = nil) throws {
+        var restoredPath: String?
+        try {
+            Self.lock.lock()
+            defer { Self.lock.unlock() }
+
+            guard id.range(of: Self.entryIDPattern, options: .regularExpression) != nil else {
+                throw err("bad entry id")
+            }
+            guard let e = listUnlocked().first(where: { $0.id == id }) else {
+                throw err("entry not found")
+            }
+            if let why = policy.checkRestoreDestination(e.originalPath) {
+                throw err(why)
+            }
+            let expectedQuarantinedPath = policy.quarantineBase + "/" + id + "/" + (e.originalPath as NSString).lastPathComponent
+            guard e.quarantinedPath == expectedQuarantinedPath else {
+                throw err("quarantined path mismatch")
+            }
+            var st = stat()
+            guard lstat(e.quarantinedPath, &st) == 0 else {
+                throw err("quarantined item missing")
+            }
+            let fm = FileManager.default
+            try fm.moveItem(atPath: e.quarantinedPath, toPath: e.originalPath)
+            try? fm.removeItem(atPath: policy.quarantineBase + "/" + id)
+            restoredPath = e.originalPath
+        }()
+
+        // Re-load a restored launchd job outside Self.lock with a bounded timeout.
+        if let orig = restoredPath, let t = launchdDomainTarget(for: orig, guiUID: guiUID) {
+            let domain = (t as NSString).deletingLastPathComponent
+            let (code, out) = run("/bin/launchctl", ["bootstrap", domain, orig], timeout: 15)
+            if code != 0 {
+                NSLog("MacCleanerHelper launchctl bootstrap %@ %@ exited %d: %@", domain, orig, code, out)
+            }
+        }
+    }
+
+    /// Permanently deletes a quarantined entry from the quarantine store after strict containment checks.
+    public func purge(_ id: String) throws {
         Self.lock.lock()
         defer { Self.lock.unlock() }
 
-        guard id.range(of: "^[0-9]{8}-[0-9]{6}-[A-F0-9]{8}$", options: .regularExpression) != nil else {
+        guard id.range(of: Self.entryIDPattern, options: .regularExpression) != nil else {
             throw err("bad entry id")
         }
-        guard let e = listUnlocked().first(where: { $0.id == id }) else {
+        guard policy.isRealDirectory(policy.quarantineBase) else {
+            throw err("quarantine directory missing")
+        }
+        let dir = policy.quarantineBase + "/" + id
+        guard policy.isRealDirectory(dir) else {
             throw err("entry not found")
         }
-        if let why = policy.checkRestoreDestination(e.originalPath) {
-            throw err(why)
+        guard let baseReal = policy.realpathOf(policy.quarantineBase),
+              let dirReal = policy.realpathOf(dir),
+              dirReal == baseReal + "/" + id else {
+            throw err("entry path outside quarantine base")
         }
-        let expectedQuarantinedPath = policy.quarantineBase + "/" + id + "/" + (e.originalPath as NSString).lastPathComponent
-        guard e.quarantinedPath == expectedQuarantinedPath else {
-            throw err("quarantined path mismatch")
-        }
-        var st = stat()
-        guard lstat(e.quarantinedPath, &st) == 0 else {
-            throw err("quarantined item missing")
-        }
-        let fm = FileManager.default
-        try fm.moveItem(atPath: e.quarantinedPath, toPath: e.originalPath)
-        try? fm.removeItem(atPath: policy.quarantineBase + "/" + id)
-        // Re-load a restored launchd job so "restore" really undoes the quarantine.
-        if let t = launchdDomainTarget(for: e.originalPath, guiUID: guiUID) {
-            let domain = (t as NSString).deletingLastPathComponent   // "system" or "gui/<uid>"
-            run("/bin/launchctl", ["bootstrap", domain, e.originalPath])
-        }
+        try FileManager.default.removeItem(atPath: dir)
     }
 
     func err(_ s: String) -> NSError {
@@ -467,9 +542,9 @@ public enum WindowReopenPlanner {
     }
 }
 
-/// Runs an external executable and captures combined output without risking a pipe-buffer deadlock.
+/// Runs an external executable and captures combined output without risking a pipe-buffer deadlock or indefinite hang.
 @discardableResult
-public func run(_ exe: String, _ args: [String]) -> (Int32, String) {
+public func run(_ exe: String, _ args: [String], timeout: TimeInterval = 30) -> (Int32, String) {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: exe)
     p.arguments = args
@@ -482,7 +557,34 @@ public func run(_ exe: String, _ args: [String]) -> (Int32, String) {
         return (-1, error.localizedDescription)
     }
     try? pipe.fileHandleForWriting.close()
+
+    var timedOut = false
+    let timeoutLock = NSLock()
+    let watchdog = DispatchWorkItem {
+        timeoutLock.lock()
+        timedOut = true
+        timeoutLock.unlock()
+        if p.isRunning {
+            p.terminate()
+            let pid = p.processIdentifier
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
+                if p.isRunning, pid > 0 { kill(pid, SIGKILL) }
+            }
+        }
+    }
+    if timeout > 0 {
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: watchdog)
+    }
+
     let data = pipe.fileHandleForReading.readDataToEndOfFile()
     p.waitUntilExit()
+    watchdog.cancel()
+
+    timeoutLock.lock()
+    let didTimeout = timedOut
+    timeoutLock.unlock()
+    if didTimeout {
+        return (-2, "timed out after \(Int(timeout))s")
+    }
     return (p.terminationStatus, String(data: data, encoding: .utf8) ?? "")
 }

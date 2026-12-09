@@ -21,8 +21,8 @@ cat > "$APP/Contents/Info.plist" <<PL
 <key>CFBundleName</key><string>MacCleaner</string>
 <key>CFBundleDisplayName</key><string>MacCleaner</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.2.1</string>
-<key>CFBundleVersion</key><string>6</string>
+<key>CFBundleShortVersionString</key><string>1.3.0</string>
+<key>CFBundleVersion</key><string>7</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
@@ -33,7 +33,7 @@ PL
 # Prefer a STABLE identity so TCC grants (Full Disk Access) survive rebuilds; fall back to ad-hoc.
 IDENT="${SIGN_IDENTITY:-}"
 if [ -z "$IDENT" ]; then
-  for pat in "MacCleaner Local Dev" "Developer ID Application" "Apple Development"; do
+  for pat in "Developer ID Application" "Apple Development" "MacCleaner Local Dev"; do
     IDENT="$(security find-identity -v -p codesigning | grep "$pat" | head -1 | sed -E 's/.*"(.*)".*/\1/' || true)"
     [ -n "$IDENT" ] && break
   done

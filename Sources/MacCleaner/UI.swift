@@ -2,13 +2,31 @@ import SwiftUI
 import AppKit
 import ServiceManagement
 import MacCleanerShared
+import MacCleanerCore
+
+/// Simple in-memory icon cache to avoid repeated IconServices disk lookups during SwiftUI list redraws.
+@MainActor
+private enum IconCache {
+    private static let cache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 400
+        return c
+    }()
+
+    static func icon(forPath path: String) -> NSImage {
+        let key = path as NSString
+        if let hit = cache.object(forKey: key) { return hit }
+        let img = NSWorkspace.shared.icon(forFile: path)
+        cache.setObject(img, forKey: key)
+        return img
+    }
+}
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var openMainWindow: (() -> Void)?
 
     func applicationWillFinishLaunching(_ notification: Notification) {
-        // Ensure relaunching after closing the window never restores a windowless state.
         UserDefaults.standard.register(defaults: ["NSQuitAlwaysKeepsWindows": false])
     }
 
@@ -117,11 +135,13 @@ final class AppModel: ObservableObject {
     @Published var apps: [AppInfo] = []
     @Published var selectedApp: AppInfo?
     @Published var selectedAppRunning = false
+    @Published var selectedAppTrashed = false
     @Published var leftovers: [CleanItem] = []
     @Published var leftoverSelected: Set<String> = []
     @Published var loadingLeftovers = false
+    @Published var loadingSystemLeftovers = false
     @Published var ignore: [String] = IgnoreList.load()
-    @Published var fdaReport = FullDiskAccess.probe()
+    @Published var fdaReport: FDAReport = .pending
     @Published var selectedAppItem: CleanItem?
     var fda: Bool { fdaReport.status == .granted }
     @Published var lastResult: String?
@@ -134,6 +154,7 @@ final class AppModel: ObservableObject {
 
     private var scanGeneration = 0
     private var fdaRefreshGeneration = 0
+    private var selectionGeneration = 0
 
     var helperEnabled: Bool { helperServiceStatus == .enabled }
     var helperStatus: String { HelperClient.statusText(for: helperServiceStatus) }
@@ -146,7 +167,8 @@ final class AppModel: ObservableObject {
         }
     }
 
-    init() {
+    init(probeFDAImmediately: Bool = false) {
+        if probeFDAImmediately { fdaReport = FullDiskAccess.probe() }
         do { rules = try RulesLoader.load() }
         catch { rulesError = error.localizedDescription }
     }
@@ -164,14 +186,14 @@ final class AppModel: ObservableObject {
     }
 
     func scanJunk() {
-        guard !scanning else { return }
+        guard !scanning, !busy else { return }
         scanGeneration += 1
         let gen = scanGeneration
         scanning = true; progress = 0; progressLabel = "Starting"; junk = []; junkSelected = []
         let rules = self.rules, ignore = self.ignore
-        let running = Self.runningBundleIDs()
+        let running = Self.runningApps()
         Task.detached(priority: .userInitiated) {
-            let items = JunkScanner(rules: rules, ignore: ignore, runningBundleIDs: running).scan { p, l in
+            let items = JunkScanner(rules: rules, ignore: ignore, runningApps: running).scan { p, l in
                 Task { @MainActor in
                     guard self.scanGeneration == gen, self.scanning else { return }
                     self.progress = p
@@ -191,31 +213,45 @@ final class AppModel: ObservableObject {
     }
 
     func loadApps() {
+        Uninstaller.invalidateReceiptsCache()
         Task.detached(priority: .userInitiated) {
             let a = Uninstaller.listApps()
             await MainActor.run {
                 self.apps = a
                 if let sel = self.selectedApp, !a.contains(where: { $0.id == sel.id }) {
+                    self.selectionGeneration += 1
                     self.selectedApp = nil
                     self.selectedAppItem = nil
                     self.selectedAppRunning = false
+                    self.selectedAppTrashed = false
+                    self.loadingLeftovers = false
+                    self.loadingSystemLeftovers = false
                     self.leftovers = []
                     self.leftoverSelected = []
                     self.systemItems = []
                     self.systemSelected = []
+                    self.systemNote = nil
                 }
             }
         }
     }
 
-    static func runningBundleIDs() -> Set<String> {
-        Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleIdentifier?.lowercased() }
-            .filter { !$0.hasPrefix("com.apple.") && $0 != appBundleID.lowercased() })
+    static func runningApps() -> [RunningAppInfo] {
+        NSWorkspace.shared.runningApplications.compactMap { app in
+            guard let bid = app.bundleIdentifier?.lowercased(), bid != appBundleID.lowercased() else { return nil }
+            return RunningAppInfo(bundleID: bid, name: app.localizedName ?? "")
+        }
     }
 
     /// Bundle IDs of every other listed app, so leftovers of siblings (e.g. a Beta/Canary build) are never matched.
     func otherBundleIDs(than app: AppInfo) -> [String] {
         apps.map { $0.bundleID.lowercased() }.filter { $0 != app.bundleID.lowercased() }
+    }
+
+    /// Team IDs of every other listed app, so shared vendor containers are not flagged while siblings remain.
+    func otherTeamIDs(than app: AppInfo) -> Set<String> {
+        Set(apps.filter { $0.bundleID.lowercased() != app.bundleID.lowercased() }
+            .compactMap { $0.teamID?.lowercased() })
     }
 
     static func runningInstances(of app: AppInfo) -> [NSRunningApplication] {
@@ -246,13 +282,17 @@ final class AppModel: ObservableObject {
     }
 
     func select(_ app: AppInfo?) {
+        selectionGeneration += 1
+        let gen = selectionGeneration
         selectedApp = app
         leftovers = []
         leftoverSelected = []
         selectedAppItem = nil
         selectedAppRunning = false
+        selectedAppTrashed = false
         guard let app else {
             loadingLeftovers = false
+            loadingSystemLeftovers = false
             systemItems = []
             systemSelected = []
             systemNote = nil
@@ -261,23 +301,24 @@ final class AppModel: ObservableObject {
         selectedAppRunning = !Self.runningInstances(of: app).isEmpty
         Task.detached(priority: .userInitiated) {
             let sz = Sizer.size(app.path)
+            let item = CleanItem(path: app.path, category: "Application", size: sz, safety: .review,
+                                 note: "The application bundle", confidence: .high)
             await MainActor.run {
-                if self.selectedApp == app {
-                    self.selectedAppItem = CleanItem(path: app.path, category: "Application", size: sz, safety: .review,
-                                                     note: "The application bundle", confidence: .high)
-                }
+                guard self.selectionGeneration == gen else { return }
+                self.selectedAppItem = item
             }
         }
-        loadSystemLeftovers(app)
+        loadSystemLeftovers(app, generation: gen)
         loadingLeftovers = true
         let ignore = self.ignore
         let others = otherBundleIDs(than: app)
+        let otherTeams = otherTeamIDs(than: app)
         Task.detached(priority: .userInitiated) {
-            let l = Uninstaller.leftovers(for: app, ignore: ignore, includeReceipts: false, otherBundleIDs: others)
+            let l = Uninstaller.leftovers(for: app, ignore: ignore, includeReceipts: false,
+                                          otherBundleIDs: others, otherTeamIDs: otherTeams)
             await MainActor.run {
-                guard self.selectedApp == app else { return }
+                guard self.selectionGeneration == gen else { return }
                 self.leftovers = l
-                // union: keep a choice the user made (e.g. ticking the app bundle) while leftovers were loading
                 self.leftoverSelected.formUnion(l.filter { $0.confidence == .high && $0.deletable }.map(\.id))
                 self.loadingLeftovers = false
             }
@@ -289,10 +330,17 @@ final class AppModel: ObservableObject {
         let changed = newStatus != helperServiceStatus
         helperServiceStatus = newStatus
         if changed {
-            let dir = Paths.home + "/Library/Logs/MacCleaner"
-            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-            try? "\(Date()) path=\(Bundle.main.bundlePath) status=\(newStatus.rawValue) \(helperStatus)\n"
-                .write(toFile: dir + "/helper-status.txt", atomically: true, encoding: .utf8)
+            let statusText = helperStatus
+            Task.detached(priority: .utility) {
+                let dir = Paths.home + "/Library/Logs/MacCleaner"
+                try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+                try? "\(Date()) path=\(Bundle.main.bundlePath) status=\(newStatus.rawValue) \(statusText)\n"
+                    .write(toFile: dir + "/helper-status.txt", atomically: true, encoding: .utf8)
+            }
+            if let app = selectedApp {
+                loadSystemLeftovers(app, generation: selectionGeneration)
+            }
+            loadQuarantine()
         }
     }
 
@@ -309,10 +357,15 @@ final class AppModel: ObservableObject {
         refreshHelper()
     }
 
-    func loadSystemLeftovers(_ app: AppInfo) {
+    func loadSystemLeftovers(_ app: AppInfo, generation: Int? = nil) {
+        let gen = generation ?? selectionGeneration
         systemItems = []; systemSelected = []; systemNote = nil
+        loadingSystemLeftovers = true
         let others = otherBundleIDs(than: app)
-        let q = AppQuery(bundleID: app.bundleID, name: app.name, teamID: app.teamID, otherBundleIDs: others)
+        let otherTeams = Array(otherTeamIDs(than: app))
+        let extraNames = app.candidateNames.filter { $0 != app.name }
+        let q = AppQuery(bundleID: app.bundleID, name: app.name, teamID: app.teamID,
+                         otherBundleIDs: others, extraNames: extraNames, otherTeamIDs: otherTeams)
         let isEnabled = helperEnabled
         Task {
             var items: [SystemItem]
@@ -335,15 +388,16 @@ final class AppModel: ObservableObject {
                     SystemItem(path: "pkgutil:" + $0, location: "Installer Receipts", size: 0, confidence: "medium", note: "pkgutil --forget")
                 }
             }.value
-            guard self.selectedApp == app else { return }
+            guard self.selectionGeneration == gen else { return }
             self.systemItems = items + receipts
             self.systemNote = note
             self.systemSelected = helperReachable ? Set(items.filter { $0.confidence == "high" }.map(\.id)) : []
+            self.loadingSystemLeftovers = false
         }
     }
 
     func removeSystem(_ items: [SystemItem]) {
-        guard !busy, helperEnabled else { return }
+        guard !busy, helperEnabled, !items.isEmpty else { return }
         let paths = items.map(\.path).filter { !$0.hasPrefix("pkgutil:") }
         let ids = items.map(\.path).filter { $0.hasPrefix("pkgutil:") }.map { String($0.dropFirst(8)) }
         busy = true
@@ -411,8 +465,24 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func purge(_ e: QuarantineEntry) {
+        guard !busy, helperEnabled else { return }
+        busy = true
+        Task {
+            defer { self.busy = false }
+            do {
+                let r = try await HelperClient.shared.purgeQuarantine([e.id])
+                lastResult = r.failed.isEmpty ? "Permanently deleted \(e.originalPath) (\(Sizer.format(e.size)))"
+                    : "Delete failed: \(r.failed.values.joined(separator: "; "))"
+            } catch {
+                lastResult = "Helper error: \(error.localizedDescription)"
+            }
+            loadQuarantine()
+        }
+    }
+
     func trash(_ items: [CleanItem]) {
-        guard !busy, !items.isEmpty else { return }
+        guard !busy, !scanning, !items.isEmpty else { return }
         busy = true
         Task.detached(priority: .userInitiated) {
             let r = Remover.moveToTrash(items)
@@ -431,6 +501,7 @@ final class AppModel: ObservableObject {
                 self.leftoverSelected.subtract(gone)
                 if let ai = self.selectedAppItem, gone.contains(ai.path) {
                     self.selectedAppItem = nil
+                    self.selectedAppTrashed = true
                     self.apps.removeAll { $0.path == ai.path }
                     self.refreshRunningState()
                 }
@@ -555,7 +626,7 @@ struct OverviewView: View {
                 Button { m.scanJunk(); m.section = .junk } label: {
                     Label("Smart Scan", systemImage: "sparkles").padding(.horizontal, 24).padding(.vertical, 6)
                 }
-                .buttonStyle(.borderedProminent).controlSize(.large).disabled(m.scanning)
+                .buttonStyle(.borderedProminent).controlSize(.large).disabled(m.scanning || m.busy)
                 if let e = m.rulesError { Text("Rules error: \(e)").foregroundStyle(.red) }
             }.padding(28)
         }
@@ -585,7 +656,7 @@ struct ItemRow: View {
             if item.path.hasPrefix("pkgutil:") {
                 Image(systemName: "doc.text").foregroundStyle(.secondary).frame(width: 22, height: 22)
             } else {
-                Image(nsImage: NSWorkspace.shared.icon(forFile: item.path)).resizable().frame(width: 22, height: 22)
+                Image(nsImage: IconCache.icon(forPath: item.path)).resizable().frame(width: 22, height: 22)
             }
             VStack(alignment: .leading, spacing: 1) {
                 Text((item.path as NSString).lastPathComponent).lineLimit(1)
@@ -616,19 +687,27 @@ struct ItemRow: View {
 struct ReviewBar: View {
     let items: [CleanItem]
     let busy: Bool
-    let action: () -> Void
+    let action: ([CleanItem]) -> Void
     @State private var confirm = false
+    @State private var pendingItems: [CleanItem] = []
     var body: some View {
         HStack {
             Text("\(items.count) selected · \(Sizer.format(items.reduce(0) { $0 + $1.size }))").font(.headline)
             Spacer()
             if busy { ProgressView().controlSize(.small) }
-            Button(role: .destructive) { confirm = true } label: { Label("Move to Trash…", systemImage: "trash") }
+            Button(role: .destructive) {
+                pendingItems = items
+                confirm = true
+            } label: { Label("Move to Trash…", systemImage: "trash") }
                 .buttonStyle(.borderedProminent).disabled(items.isEmpty || busy)
         }
         .padding(12).background(.bar)
-        .confirmationDialog("Move \(items.count) item(s) to the Trash?", isPresented: $confirm) {
-            Button("Move to Trash", role: .destructive, action: action)
+        .confirmationDialog("Move \(pendingItems.count) item(s) to the Trash?", isPresented: $confirm) {
+            Button("Move to Trash", role: .destructive) {
+                let snapshot = pendingItems
+                pendingItems = []
+                action(snapshot)
+            }
         } message: { Text("Items are moved to the Trash (not permanently deleted). You can restore them from the Trash.") }
     }
 }
@@ -674,8 +753,8 @@ struct JunkView: View {
                                            description: Text("Click Scan to find caches, logs and developer junk."))
                 }
             }
-            ReviewBar(items: m.junk.filter { m.junkSelected.contains($0.id) }, busy: m.busy) {
-                m.trash(m.junk.filter { m.junkSelected.contains($0.id) })
+            ReviewBar(items: m.junk.filter { m.junkSelected.contains($0.id) }, busy: m.busy || m.scanning) { snapshot in
+                m.trash(snapshot)
             }
         }
     }
@@ -698,7 +777,7 @@ struct UninstallerView: View {
                 }.padding(10)
                 List(filtered, selection: Binding(get: { m.selectedApp?.id }, set: { id in m.select(m.apps.first { $0.id == id }) })) { a in
                     HStack(spacing: 8) {
-                        Image(nsImage: NSWorkspace.shared.icon(forFile: a.path)).resizable().frame(width: 26, height: 26)
+                        Image(nsImage: IconCache.icon(forPath: a.path)).resizable().frame(width: 26, height: 26)
                         VStack(alignment: .leading, spacing: 1) {
                             Text(a.name).lineLimit(1)
                             Text(a.bundleID).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
@@ -718,13 +797,13 @@ struct UninstallerView: View {
         if let a = m.selectedApp {
             VStack(spacing: 0) {
                 HStack(spacing: 12) {
-                    Image(nsImage: NSWorkspace.shared.icon(forFile: a.path)).resizable().frame(width: 44, height: 44)
+                    Image(nsImage: IconCache.icon(forPath: a.path)).resizable().frame(width: 44, height: 44)
                     VStack(alignment: .leading) {
                         Text(a.name).font(.title2.bold()).lineLimit(1)
                         Text("\(a.bundleID) · Team \(a.teamID ?? "unsigned")").font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                     }
                     Spacer()
-                    if m.loadingLeftovers { ProgressView().controlSize(.small) }
+                    if m.loadingLeftovers || m.loadingSystemLeftovers { ProgressView().controlSize(.small) }
                 }.padding(.horizontal, 16).padding(.vertical, 12)
                 if m.selectedAppRunning {
                     HStack(spacing: 10) {
@@ -742,7 +821,7 @@ struct UninstallerView: View {
                     SwiftUI.Section("Application") {
                         if let ai = m.selectedAppItem {
                             ItemRow(item: ai, selected: $m.leftoverSelected, allowIgnore: false, onIgnore: m.addIgnore)
-                        } else if !FileManager.default.fileExists(atPath: a.path) {
+                        } else if m.selectedAppTrashed {
                             Text("Application moved to Trash").foregroundStyle(.secondary)
                         } else {
                             HStack { ProgressView().controlSize(.small); Text("Measuring…").foregroundStyle(.secondary) }
@@ -754,7 +833,11 @@ struct UninstallerView: View {
                     }
                     SwiftUI.Section {
                         if let n = m.systemNote { Text(n).font(.caption).foregroundStyle(.orange) }
-                        if m.systemItems.isEmpty { Text("No system-level leftovers found").foregroundStyle(.secondary) }
+                        if m.loadingSystemLeftovers {
+                            HStack { ProgressView().controlSize(.small); Text("Scanning system leftovers…").foregroundStyle(.secondary) }
+                        } else if m.systemItems.isEmpty {
+                            Text("No system-level leftovers found").foregroundStyle(.secondary)
+                        }
                         ForEach(m.systemItems) { s in SystemRow(item: s, selected: $m.systemSelected, enabled: m.helperEnabled && m.systemNote == nil) }
                     } header: { Text("System-level leftovers in /Library & receipts (\(m.systemItems.count)) · needs helper") }
                 }
@@ -765,8 +848,10 @@ struct UninstallerView: View {
                     systemItems: m.systemItems.filter { m.systemSelected.contains($0.id) },
                     helperEnabled: m.helperEnabled && m.systemNote == nil,
                     busy: m.busy,
-                    trash: { m.trash(userSelected(a)) },
-                    quarantine: { m.removeSystem(m.systemItems.filter { m.systemSelected.contains($0.id) }) }
+                    loadingUser: m.loadingLeftovers,
+                    loadingSystem: m.loadingSystemLeftovers,
+                    trash: { snapshot in m.trash(snapshot) },
+                    quarantine: { snapshot in m.removeSystem(snapshot) }
                 )
             }
         } else {
@@ -801,16 +886,20 @@ struct SystemRow: View {
     }
 }
 
-/// One bottom bar for both kinds of deletion, so nothing is pushed off-screen.
+/// One bottom bar for both kinds of deletion, freezing the exact confirmed snapshot to prevent TOCTOU.
 struct ActionBar: View {
     let userItems: [CleanItem]
     let systemItems: [SystemItem]
     let helperEnabled: Bool
     let busy: Bool
-    let trash: () -> Void
-    let quarantine: () -> Void
+    let loadingUser: Bool
+    let loadingSystem: Bool
+    let trash: ([CleanItem]) -> Void
+    let quarantine: ([SystemItem]) -> Void
     @State private var confirmUser = false
     @State private var confirmSys = false
+    @State private var pendingUserItems: [CleanItem] = []
+    @State private var pendingSystemItems: [SystemItem] = []
     var body: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
@@ -823,24 +912,39 @@ struct ActionBar: View {
             Spacer()
             if busy { ProgressView().controlSize(.small) }
             if !systemItems.isEmpty {
-                Button { confirmSys = true } label: { Label("Quarantine…", systemImage: "lock.shield") }
-                    .tint(.purple).disabled(!helperEnabled || busy).fixedSize()
+                Button {
+                    pendingSystemItems = systemItems
+                    confirmSys = true
+                } label: { Label("Quarantine…", systemImage: "lock.shield") }
+                    .tint(.purple).disabled(!helperEnabled || busy || loadingSystem).fixedSize()
             }
-            Button(role: .destructive) { confirmUser = true } label: { Label("Move to Trash…", systemImage: "trash") }
-                .buttonStyle(.borderedProminent).disabled(userItems.isEmpty || busy).fixedSize()
+            Button(role: .destructive) {
+                pendingUserItems = userItems
+                confirmUser = true
+            } label: { Label("Move to Trash…", systemImage: "trash") }
+                .buttonStyle(.borderedProminent).disabled(userItems.isEmpty || busy || loadingUser).fixedSize()
         }
         .padding(12).background(.bar)
-        .confirmationDialog("Move \(userItems.count) item(s) to the Trash?", isPresented: $confirmUser) {
-            Button("Move to Trash", role: .destructive, action: trash)
+        .confirmationDialog("Move \(pendingUserItems.count) item(s) to the Trash?", isPresented: $confirmUser) {
+            Button("Move to Trash", role: .destructive) {
+                let snapshot = pendingUserItems
+                pendingUserItems = []
+                trash(snapshot)
+            }
         } message: { Text("Items are moved to the Trash (not permanently deleted).") }
-        .confirmationDialog("Quarantine \(systemItems.count) system item(s)?", isPresented: $confirmSys) {
-            Button("Quarantine", role: .destructive, action: quarantine)
-        } message: { Text("The privileged helper moves them to /Library/Application Support/MacCleaner/Quarantine (restorable in Settings). Launch daemons/agents are unloaded once moved (and reloaded on restore); receipts are forgotten with pkgutil --forget (not restorable).") }
+        .confirmationDialog("Quarantine \(pendingSystemItems.count) system item(s)?", isPresented: $confirmSys) {
+            Button("Quarantine", role: .destructive) {
+                let snapshot = pendingSystemItems
+                pendingSystemItems = []
+                quarantine(snapshot)
+            }
+        } message: { Text("The privileged helper moves them to /Library/Application Support/MacCleaner/Quarantine (restorable or deletable in Settings). Launch daemons/agents are unloaded once moved (and reloaded on restore); receipts are forgotten with pkgutil --forget (not restorable).") }
     }
 }
 
 struct SettingsView: View {
     @EnvironmentObject var m: AppModel
+    @State private var pendingPurge: QuarantineEntry?
     var body: some View {
         Form {
             SwiftUI.Section("Full Disk Access") {
@@ -893,6 +997,7 @@ struct SettingsView: View {
                         }
                         Spacer()
                         Button("Restore") { m.restore(e) }.disabled(m.busy)
+                        Button("Delete…", role: .destructive) { pendingPurge = e }.disabled(m.busy)
                     }
                 }
             }
@@ -917,10 +1022,22 @@ struct SettingsView: View {
                 }
             }
             SwiftUI.Section("Safety") {
-                Text("User items go to the Trash via FileManager.trashItem; system items go to a root-owned quarantine via the helper. Nothing is deleted permanently. System locations, your home folder, personal folders (Desktop, Documents, Downloads, etc.), and top-level Library folders are hard-blocked.").font(.caption)
+                Text("User items go to the Trash via FileManager.trashItem; system items go to a root-owned quarantine via the helper (restorable or permanently deletable in Settings). System locations, Apple items, personal folders (Desktop, Documents, Downloads, etc.), and top-level Library folders are hard-blocked.").font(.caption)
             }
         }
         .formStyle(.grouped)
         .onAppear { m.refreshHelper(); if m.helperEnabled { m.loadQuarantine() } }
+        .confirmationDialog("Permanently delete quarantined item?", isPresented: Binding(get: { pendingPurge != nil }, set: { if !$0 { pendingPurge = nil } })) {
+            if let e = pendingPurge {
+                Button("Delete Permanently", role: .destructive) {
+                    pendingPurge = nil
+                    m.purge(e)
+                }
+            }
+        } message: {
+            if let e = pendingPurge {
+                Text("This permanently deletes \(e.originalPath) (\(Sizer.format(e.size))) from quarantine and cannot be undone.")
+            }
+        }
     }
 }

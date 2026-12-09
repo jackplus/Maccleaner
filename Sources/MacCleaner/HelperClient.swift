@@ -54,12 +54,14 @@ final class HelperClient {
         return "identifier \"\(helperMachService)\""
     }()
 
-    static let callTimeout: TimeInterval = 300
+    /// Upper bound on any helper RPC so a hung helper can never leave the UI stuck in `busy`.
+    static let callTimeout: TimeInterval = 120
 
     private func call<T: Decodable>(_ t: T.Type, _ body: @escaping (MacCleanerHelperProtocol, @escaping (Data?, String?) -> Void) -> Void) async throws -> T {
         try await withCheckedThrowingContinuation { cont in
             let lock = NSLock()
             var done = false
+            var timeoutItem: DispatchWorkItem?
             let c = NSXPCConnection(machServiceName: helperMachService, options: .privileged)
             c.remoteObjectInterface = NSXPCInterface(with: MacCleanerHelperProtocol.self)
             c.setCodeSigningRequirement(Self.helperRequirement)
@@ -71,12 +73,23 @@ final class HelperClient {
                     return
                 }
                 done = true
+                let item = timeoutItem
+                timeoutItem = nil
                 lock.unlock()
+                item?.cancel()
                 c.invalidationHandler = nil
                 c.interruptionHandler = nil
                 c.invalidate()
                 cont.resume(with: result)
             }
+
+            let work = DispatchWorkItem {
+                finish(.failure(NSError(domain: "Helper", code: 7, userInfo: [NSLocalizedDescriptionKey: "Helper did not reply within \(Int(Self.callTimeout)) s"])))
+            }
+            lock.lock()
+            timeoutItem = work
+            lock.unlock()
+            DispatchQueue.global().asyncAfter(deadline: .now() + Self.callTimeout, execute: work)
 
             c.interruptionHandler = {
                 finish(.failure(NSError(domain: "Helper", code: 5, userInfo: [NSLocalizedDescriptionKey: "Helper connection interrupted"])))
@@ -85,10 +98,6 @@ final class HelperClient {
                 finish(.failure(NSError(domain: "Helper", code: 6, userInfo: [NSLocalizedDescriptionKey: "Helper connection invalidated (check helper approval and signature)"])))
             }
             c.resume()
-            // Never leave the UI stuck in `busy` if the helper hangs (e.g. a launchctl bootout that never returns).
-            DispatchQueue.global().asyncAfter(deadline: .now() + Self.callTimeout) {
-                finish(.failure(NSError(domain: "Helper", code: 7, userInfo: [NSLocalizedDescriptionKey: "Helper did not reply within \(Int(Self.callTimeout)) s"])))
-            }
 
             guard let p = c.remoteObjectProxyWithErrorHandler({ e in
                 finish(.failure(NSError(domain: "Helper", code: 2, userInfo: [NSLocalizedDescriptionKey: e.localizedDescription])))
@@ -123,5 +132,8 @@ final class HelperClient {
     }
     func restore(_ ids: [String]) async throws -> OpResult {
         try await call(OpResult.self) { $0.restore(ids, reply: $1) }
+    }
+    func purgeQuarantine(_ ids: [String]) async throws -> OpResult {
+        try await call(OpResult.self) { $0.purgeQuarantine(ids, reply: $1) }
     }
 }
