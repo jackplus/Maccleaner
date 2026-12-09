@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "rules": [
+    {"id": "user-caches", "category": "User Caches", "paths": ["~/Library/Caches/*"], "exclude": ["com.apple.*", "CloudKit", "GeoServices", "FamilyCircle", "familycircled", "PassKit", "Metadata", "SiriTTS", "com.tedji.MacCleaner*"], "safety": "safe",
+     "description": "Per-app caches. Apps rebuild them on demand; removing may slow the next launch."},
+    {"id": "user-logs", "category": "User Logs", "paths": ["~/Library/Logs/*"], "exclude": ["MacCleaner", "com.tedji.MacCleaner*", "DiagnosticReports"], "safety": "safe",
+     "description": "Diagnostic and app log files. Not needed for normal operation."},
+    {"id": "xcode-deriveddata", "category": "Xcode Junk", "paths": ["~/Library/Developer/Xcode/DerivedData/*"], "exclude": [], "safety": "safe",
+     "description": "Xcode build intermediates; regenerated on next build."},
+    {"id": "xcode-archives", "category": "Xcode Junk", "paths": ["~/Library/Developer/Xcode/Archives/*"], "exclude": [], "safety": "review",
+     "description": "App archives incl. dSYMs. Keep the ones you may need for crash symbolication."},
+    {"id": "xcode-device-support", "category": "Xcode Junk", "paths": ["~/Library/Developer/Xcode/iOS DeviceSupport/*", "~/Library/Developer/Xcode/macOS DeviceSupport/*"], "exclude": [], "safety": "review",
+     "description": "Device symbol caches; re-downloaded when a device reconnects."},
+    {"id": "simulator-caches", "category": "Xcode Junk", "paths": ["~/Library/Developer/CoreSimulator/Caches/*"], "exclude": [], "safety": "safe",
+     "description": "CoreSimulator dyld and runtime caches."},
+    {"id": "darwin-user-cache", "category": "Temporary System Caches", "paths": ["$DARWIN_USER_CACHE_DIR/*"], "include": ["*.*", "clang"], "exclude": ["com.apple.*", "com.tedji.MacCleaner*"], "safety": "review",
+     "description": "Per-user cache folder under /var/folders (getconf DARWIN_USER_CACHE_DIR). Third-party reverse-DNS entries and clang module cache only; Apple daemon caches (homed, proactived, …) are skipped."},
+    {"id": "trash", "category": "Trash", "paths": ["~/.Trash"], "exclude": [], "safety": "info",
+     "description": "Size of your Trash. Shown for information only; empty it from Finder."}
+  ]
+}

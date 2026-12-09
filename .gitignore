@@ -1,0 +1,9 @@
+.DS_Store
+.build/
+.swiftpm/
+build/
+Icon/AppIcon.iconset/
+Icon/icon_1024.png
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
